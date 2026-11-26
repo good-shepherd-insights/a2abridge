@@ -88,6 +88,33 @@ func RunBridge(args []string, _, stderr io.Writer) int {
 	}
 	log := slog.New(h).With("agent", *name, "id", *idFlag, "state_dir", resolvedStateDir)
 
+	// Bearer tokens are checked before binding, so a bad configuration never
+	// holds the port. The errors name the entry, never the token.
+	peerTokens, err := agent.LoadPeerTokens()
+	var authTokens *agent.AuthTokens
+	if err == nil {
+		authTokens, err = agent.LoadAuthTokens()
+	}
+	if err != nil {
+		log.Error("bearer tokens", "err", err)
+		fmt.Fprintf(stderr, "a2abridge bridge: %v\n", err)
+		return 1
+	}
+	// The responder's claude/codex children and the user hooks inherit our
+	// environment; they have no use for the tokens.
+	for _, k := range []string{"A2A_PEER_TOKENS", "A2A_AUTH_TOKENS"} {
+		if err := os.Unsetenv(k); err != nil {
+			log.Warn("unset token variable", "var", k, "err", err)
+		}
+	}
+	if authTokens != nil {
+		log.Info("bearer auth on", "names", authTokens.Count())
+	}
+	if peerTokens != nil {
+		urls, names := peerTokens.Describe()
+		log.Info("outbound bearer tokens", "url_keys", len(urls), "name_keys", len(names), "urls", urls, "names", names)
+	}
+
 	// Bind is also our singleton lock. On a fast parent restart the previous
 	// bridge may still be releasing this port for a few hundred milliseconds, so
 	// retry a bounded number of times to let the new bridge win once the old one
@@ -167,6 +194,9 @@ func RunBridge(args []string, _, stderr io.Writer) int {
 	if *model != "" {
 		card.Description = card.Description + " | model=" + *model
 	}
+	if authTokens != nil {
+		agent.AdvertiseBearer(card)
+	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -180,6 +210,10 @@ func RunBridge(args []string, _, stderr io.Writer) int {
 	// no-op and we rely on the stdin-EOF shutdown below (ServeStdio returning).
 	setParentDeathSignal(log)
 
+	// channel stays nil unless A2A_NUDGE=channel; a nil *agent.Channel adds
+	// no MCP options and handles nothing.
+	var channel *agent.Channel
+
 	if responderMode != "" {
 		r, rerr := agent.NewResponder(responderMode, card, executor, log)
 		if rerr != nil {
@@ -189,6 +223,9 @@ func RunBridge(args []string, _, stderr io.Writer) int {
 			defer r.Close()
 			log.Info("autonomous responder enabled", "mode", responderMode)
 		}
+		if nudgeMode != "" {
+			log.Warn("A2A_NUDGE is ignored while A2A_RESPONDER is set", "nudge", nudgeMode)
+		}
 	} else if nudgeMode != "" {
 		if nudgeMode == "auto" {
 			nudgeMode = agent.DetectNudgeMode()
@@ -196,6 +233,13 @@ func RunBridge(args []string, _, stderr io.Writer) int {
 		switch nudgeMode {
 		case "":
 			log.Warn("A2A_NUDGE=auto but no backend detected (not in tmux, not on darwin)")
+		case "channel":
+			// Push each message into the Claude Code session as an MCP
+			// channel event. Only an explicit A2A_NUDGE=channel gets here:
+			// DetectNudgeMode never returns it.
+			channel = agent.NewChannel(log)
+			store.OnIncoming = channel.Handle
+			log.Info("channel wake enabled")
 		case "dtach":
 			// dtach backend: inject into the supervising dtach master socket.
 			// Socket via A2A_NUDGE_SOCKET, defaulting to ~/.dtach/<name>.
@@ -225,13 +269,28 @@ func RunBridge(args []string, _, stderr io.Writer) int {
 		log.Error("client tls config", "err", err)
 		return 1
 	}
-	peers := agent.NewPeers(clientTLS, log)
+	peers := agent.NewPeers(clientTLS, peerTokens, log)
 	// The SSRF guard matters once the bridge is reachable across machines; a
 	// loopback bridge's webhooks legitimately point at 127.0.0.1.
 	allowPrivatePush := !fed.Enabled() || os.Getenv("A2A_PUSH_ALLOW_PRIVATE") == "1"
 	pushSender := agent.NewPushSender(clientTLS, allowPrivatePush, log)
 
-	a2aHandler, err := agent.NewA2AHTTPHandler(card, executor, tasks, pushConfigs, pushSender, log)
+	// The MCP server exists before the A2A server starts serving, so a
+	// message that arrives during startup finds the channel attached.
+	mcpSrv := server.NewMCPServer("a2abridge", buildinfo.Get().Version, channel.ServerOptions()...)
+	channel.Attach(mcpSrv)
+	agent.RegisterTools(mcpSrv, &agent.MCPDeps{
+		Lifetime:     ctx,
+		Store:        store,
+		Executor:     executor,
+		Peers:        peers,
+		OwnCard:      card,
+		SelfURL:      selfURL,
+		DirectoryURL: *directoryURL,
+		Log:          log,
+	})
+
+	a2aHandler, err := agent.NewA2AHTTPHandler(card, executor, tasks, pushConfigs, pushSender, authTokens, log)
 	if err != nil {
 		log.Error("a2a handler", "err", err)
 		return 1
@@ -297,25 +356,13 @@ func RunBridge(args []string, _, stderr io.Writer) int {
 		}
 	}()
 
-	mcpSrv := server.NewMCPServer("a2abridge", buildinfo.Get().Version)
-	agent.RegisterTools(mcpSrv, &agent.MCPDeps{
-		Lifetime:     ctx,
-		Store:        store,
-		Executor:     executor,
-		Peers:        peers,
-		OwnCard:      card,
-		SelfURL:      selfURL,
-		DirectoryURL: *directoryURL,
-		Log:          log,
-	})
-
 	go func() {
 		log.Info("mcp stdio server starting")
 		// ServeStdio reads os.Stdin and returns when it closes — which happens
 		// when the parent (MCP host) goes away. Always shut the bridge down when
 		// it returns, even on a clean EOF (err == nil), so the bridge never
 		// outlives its parent while still holding the port.
-		if err := server.ServeStdio(mcpSrv); err != nil {
+		if err := server.ServeStdio(mcpSrv, channel.StdioOptions()...); err != nil {
 			log.Error("mcp serve", "err", err)
 		}
 		log.Info("mcp stdio server exited, shutting down bridge")

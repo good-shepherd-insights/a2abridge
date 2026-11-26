@@ -1,6 +1,8 @@
 package agent
 
 import (
+	"context"
+	"crypto/x509"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -34,12 +36,17 @@ const maxRequestBodyBytes = 10 << 20
 // A2A-Version, rejects SubscribeToTask for missing or finished tasks with a
 // plain error, serves the card with cache headers and stamps event
 // timestamps in UTC.
+//
+// With auth set, every route except the card and /healthz needs one of its
+// bearer tokens, and the token's name reaches the executor as the call's
+// authenticated User. nil auth leaves every route open.
 func NewA2AHTTPHandler(
 	card *a2a.AgentCard,
 	executor a2asrv.AgentExecutor,
 	tasks taskstore.Store,
 	pushConfigs push.ConfigStore,
 	pushSender push.Sender,
+	auth *AuthTokens,
 	log *slog.Logger,
 ) (http.Handler, error) {
 	cardHandler, err := newAgentCardHandler(card, time.Now())
@@ -56,11 +63,15 @@ func NewA2AHTTPHandler(
 	handler := a2asrv.NewHandler(utcExecutor{next: executor},
 		a2asrv.WithTaskStore(tasks),
 		a2asrv.WithPushNotifications(pushConfigs, pushSender),
-		a2asrv.WithCallInterceptors(enforcer),
+		a2asrv.WithCallInterceptors(enforcer, peerCertInterceptor{}, authInterceptor{}),
 		a2asrv.WithLogger(log),
 	)
+	protect := func(h http.Handler) http.Handler { return h }
+	if auth != nil {
+		protect = func(h http.Handler) http.Handler { return auth.requireBearer(h, log) }
+	}
 	guard := &protocolGuard{tasks: tasks, streaming: card.Capabilities.Streaming, log: log}
-	rest := guard.rest(a2asrv.NewRESTHandler(handler))
+	rest := protect(guard.rest(a2asrv.NewRESTHandler(handler)))
 
 	mux := http.NewServeMux()
 	// No method in the pattern: the card handler answers CORS preflight itself.
@@ -71,10 +82,10 @@ func NewA2AHTTPHandler(
 		}
 	})
 	// Per-bridge metrics (inbox_size, messages_received, tasks_failed, ...).
-	mux.Handle("GET /metrics", metrics.Handler())
+	mux.Handle("GET /metrics", protect(metrics.Handler()))
 	// {$} pins the JSON-RPC endpoint to exactly "/" so unknown paths get a
 	// proper 404 from the mux instead of falling into the dispatcher.
-	mux.Handle("POST /{$}", guard.jsonrpc(a2asrv.NewJSONRPCHandler(handler)))
+	mux.Handle("POST /{$}", protect(guard.jsonrpc(a2asrv.NewJSONRPCHandler(handler))))
 	// The REST handler routes methods itself; only its paths are delegated.
 	for _, pattern := range []string{"/message:send", "/message:stream", "/tasks", "/tasks/", "/extendedAgentCard"} {
 		mux.Handle(pattern, rest)
@@ -83,6 +94,52 @@ func NewA2AHTTPHandler(
 		if r.Body != nil && r.Body != http.NoBody {
 			r.Body = http.MaxBytesReader(w, r.Body, maxRequestBodyBytes)
 		}
+		if r.TLS != nil && len(r.TLS.PeerCertificates) > 0 {
+			r = r.WithContext(context.WithValue(r.Context(), peerCertKey{}, certName(r.TLS.PeerCertificates[0])))
+		}
 		mux.ServeHTTP(w, r)
 	}), nil
+}
+
+// peerCertAttr is the a2asrv.User attribute holding the name in the
+// caller's verified client certificate.
+const peerCertAttr = "peerCert"
+
+type peerCertKey struct{}
+
+// peerCertInterceptor copies the verified client-certificate name from the
+// HTTP request into the call's User, which a2a-go hands to the executor.
+// It adds an attribute and leaves the rest of the User as it is.
+type peerCertInterceptor struct {
+	a2asrv.PassthroughCallInterceptor
+}
+
+func (peerCertInterceptor) Before(ctx context.Context, callCtx *a2asrv.CallContext, _ *a2asrv.Request) (context.Context, any, error) {
+	name, _ := ctx.Value(peerCertKey{}).(string)
+	if name == "" {
+		return ctx, nil, nil
+	}
+	if callCtx.User == nil {
+		callCtx.User = &a2asrv.User{}
+	}
+	if callCtx.User.Attributes == nil {
+		callCtx.User.Attributes = map[string]any{}
+	}
+	callCtx.User.Attributes[peerCertAttr] = name
+	return ctx, nil, nil
+}
+
+// certName is the name a certificate identifies: its CN, else its first DNS
+// SAN, else its first IP SAN. The server's TLS config has already verified
+// the chain (and A2A_PEER_ALLOW) before a request gets here.
+func certName(cert *x509.Certificate) string {
+	switch {
+	case cert.Subject.CommonName != "":
+		return cert.Subject.CommonName
+	case len(cert.DNSNames) > 0:
+		return cert.DNSNames[0]
+	case len(cert.IPAddresses) > 0:
+		return cert.IPAddresses[0].String()
+	}
+	return ""
 }

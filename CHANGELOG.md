@@ -6,6 +6,77 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [4.1.1] — 2026-11-26
+
+### Fixed
+
+- **`install --apply` no longer discards what you added to the `a2a` entry.**
+  It used to replace the whole entry, so a transport `type`, extra env vars
+  such as `A2A_MODEL` or `A2A_SKILLS`, and extra `bridge` flags were gone after
+  an upgrade. The entry is now merged: the binary path is updated, missing env
+  vars are filled in, everything else stays. `--directory` replaces the stored
+  directory URL only when you pass the flag. Applies to Claude Code, Codex,
+  Cursor, Cline, Gemini CLI and Antigravity CLI.
+- **Codex `config.toml` is edited in place.** `install` and `uninstall` used to
+  re-encode the whole file, which dropped every comment, reordered the tables
+  and lost the tool approval tables under `[mcp_servers.a2a]`. Now only the
+  lines of the `a2a` entry change. A layout that cannot be patched line by line
+  is still re-encoded, with a note in the output and the original in the
+  `.bak` file.
+- **No more duplicate skill in Claude Code.** The previous skill was renamed to
+  `a2a-bridge.bak.<timestamp>` inside `~/.claude/skills`, where Claude Code
+  loaded it as a second skill. Backups of the skill now go to
+  `~/.a2abridge/backups`, on `install` and on `uninstall`. A skill or hook that
+  already matches the bundled one is left alone, so re-running `install` makes
+  no backup at all.
+- **`doctor` no longer reports a customised entry as stale.** It compared the
+  entry literally with the defaults and resolved its own path differently from
+  `install`, so a fresh install with a symlinked binary or a hand-added env var
+  showed a warning.
+
+## [4.1.0] — 2026-11-26
+
+### Added
+
+- **`A2A_NUDGE=channel` wakes an idle Claude Code session through MCP
+  channels** (#46). Every incoming message, and every reply to a task this
+  agent sent, goes to the session as a `notifications/claude/channel` event
+  with `task_id`, `context_id`, `claimed_from` (the sender's own claim, not
+  verified) and, with federation TLS on, `peer_cert` (the verified certificate
+  name). With bearer tokens on, it also carries `auth_name`, the name of the
+  token the sender used. In this mode the stdio server offers MCP versions up to 2025-11-25
+  only, because Claude Code skips channel events on a 2026-07-28 connection.
+  `auto` never picks `channel`. The bridge logs one warning on the first event,
+  since Claude Code does not confirm delivery, and one if the client is not
+  Claude Code or uses the 2026-07-28 revision. Needs the server in
+  `.mcp.json` or the user config and Claude Code started with
+  `--dangerously-load-development-channels server:<name>`.
+
+- **Bearer tokens for peer calls** ([#47](https://github.com/vbcherepanov/a2abridge/issues/47)),
+  for A2A agents without client certificates, such as Hermes.
+  `A2A_PEER_TOKENS` (or `A2A_PEER_TOKENS_FILE`) sends `Authorization: Bearer`
+  to the peer each token is configured for, matched by base URL or by Agent
+  Card name. It never goes over plain HTTP to a host that is not loopback, and
+  never across a redirect to another host; a redirect toward a token the
+  original request did not carry is refused. `A2A_AUTH_TOKENS` (or
+  `A2A_AUTH_TOKENS_FILE`) takes `name:token` pairs. Without a valid token,
+  protocol routes and `/metrics` answer `401` with `WWW-Authenticate: Bearer`,
+  while the Agent Card and `/healthz` stay open. The card lists the bearer
+  scheme, and the token's name reaches the agent as `authName` next to the
+  self-reported `from`: in `a2a_inbox`, the prompt hook, the `on-inbound`
+  user hook (`A2A_EVENT_AUTH_NAME`) and the `A2A_RESPONDER` prompt. With mTLS
+  on, a request needs both. A malformed configuration, or a token variable
+  that is set but empty, stops the bridge at startup without printing the
+  token, and the token variables are dropped
+  from the environment that child processes inherit.
+
+### Fixed
+
+- **The prompt hook no longer lets a peer forge a message line.** A `from`
+  with a backtick or a line break could fake another sender's line in the
+  injected context. Labels lose their backticks, and line breaks in any
+  field become spaces.
+
 ### Changed
 
 - **a2a-go v2.9.0.** Its Agent Card handler now sets `ETag` and answers
